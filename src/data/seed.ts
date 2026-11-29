@@ -181,7 +181,7 @@ export const LANDMARKS: Landmark[] = [
     district: 'Beverly Hills, Lahug',
     latitude: 10.33845,
     longitude: 123.89075,
-    imageUrl: null,
+    imageUrl: '/landmarks/taoist-temple.jpg',
     admissionFee: 0,
     rating: 4.6,
     visitCount: 0,
