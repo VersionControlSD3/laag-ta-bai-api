@@ -18,6 +18,23 @@ export type Identification = {
   landmarkId: string | null
   confidence: number
   discovered?: DiscoveredLandmark | null
+  /** Up to 5 candidate ids that look most like the photo (same kind of place, style or setting). */
+  relatedLandmarkIds?: string[]
+  /** Short, user-safe description of what the photo shows, e.g. "Scenic mountain overlook". */
+  detectedHint?: string | null
+  /** False when the photo shows no place at all (selfie, food, object, blank wall). */
+  depictsPlace?: boolean
+}
+
+export const MAX_RELATED_LANDMARKS = 5
+export const MAX_HINT_LENGTH = 80
+
+/** Keeps a model-written hint to one short plain line, or null. */
+export function cleanHint(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const text = value.replace(/[\s*_`#>]+/g, ' ').trim()
+  if (!text) return null
+  return text.length > MAX_HINT_LENGTH ? `${text.slice(0, MAX_HINT_LENGTH - 1).trimEnd()}…` : text
 }
 
 export interface AiService {
@@ -90,6 +107,10 @@ export function createGeminiService(apiKey: string, model: string): AiService {
                     'If it matches a candidate from the list, return that candidate\'s landmarkId in "landmarkId" and confidence (0 to 1).',
                     'If it does NOT match any candidate in the list, but IS a recognized heritage site, landmark, monument, or cultural attraction in Cebu, set landmarkId to null, confidence (0 to 1), and provide the details in "discovered" with a verified or historically grounded story (about, significance, architecture, trivia), appropriate category (church, fort, monument, museum, heritage_house, temple), and district or municipality in Cebu.',
                     'If the image is NOT a landmark in Cebu (for example, a personal selfie, random object, animal, vehicle, ordinary street, or a place outside Cebu), return landmarkId: null and discovered: null with low confidence.',
+                    'Always also fill these, whatever the match:',
+                    `- "relatedLandmarkIds": up to ${MAX_RELATED_LANDMARKS} ids from the list above that look most like the photo (same kind of place, era, style or setting), most similar first. Use only ids from the list.`,
+                    '- "detectedHint": a short, neutral description of what the photo shows in at most 6 words, e.g. "Scenic mountain overlook", "Historic stone church", "Plate of food". Never describe people.',
+                    '- "depictsPlace": false if the photo shows no building, monument or outdoor place at all (a selfie, food, an object, a blank wall); otherwise true.',
                   ].join('\n'),
                 },
               ],
@@ -129,24 +150,35 @@ export function createGeminiService(apiKey: string, model: string): AiService {
                   },
                   required: ['name', 'category', 'district', 'story'],
                 },
+                relatedLandmarkIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+                detectedHint: { type: Type.STRING, nullable: true },
+                depictsPlace: { type: Type.BOOLEAN },
               },
-              required: ['landmarkId', 'confidence'],
+              required: ['landmarkId', 'confidence', 'relatedLandmarkIds', 'detectedHint', 'depictsPlace'],
             },
             safetySettings: SAFETY_SETTINGS,
           },
         }),
       )
-      let parsed: Partial<Identification> = {}
+      let parsed: Partial<Identification>
       try {
         parsed = JSON.parse(response.text ?? '{}') as Partial<Identification>
       } catch {
         parsed = {}
       }
-      const known = candidates.some((c) => c.id === parsed.landmarkId)
+      const ids = new Set(candidates.map((c) => c.id))
+      const known = ids.has(parsed.landmarkId as string)
+      const related = Array.isArray(parsed.relatedLandmarkIds) ? parsed.relatedLandmarkIds : []
       return {
         landmarkId: known ? (parsed.landmarkId ?? null) : null,
         confidence: Math.min(Math.max(Number(parsed.confidence) || 0, 0), 1),
         discovered: parsed.discovered ?? null,
+        relatedLandmarkIds: [...new Set(related.filter((id) => typeof id === 'string' && ids.has(id)))].slice(
+          0,
+          MAX_RELATED_LANDMARKS,
+        ),
+        detectedHint: cleanHint(parsed.detectedHint),
+        depictsPlace: parsed.depictsPlace !== false,
       }
     },
     async chat({ landmark, messages, language }) {
