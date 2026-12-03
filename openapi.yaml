@@ -477,6 +477,7 @@ paths:
         directions from the supplied origin. Rate limited to 20 requests/minute/IP.
         Requires the server GOOGLE_MAPS_API_KEY with Routes API enabled. Returns no_routes
         when Google has no coverage for that journey; never invents jeepney codes or fares.
+        The primary suggestion is first. Routes are sorted by walking distance, then by total journey time.
         Coordinates are sent to Google for this request and are not persisted by this handler.
         Display Google's required attribution and returned transit agency attribution with directions.
       requestBody:
@@ -486,7 +487,7 @@ paths:
             schema: { $ref: '#/components/schemas/CommuteInput' }
       responses:
         '200':
-          description: Transit routes or an explicit no_routes result
+          description: Transit routes returned by Google, including alternatives, or an explicit no_routes result
           content:
             application/json:
               schema:
@@ -888,7 +889,7 @@ components:
               properties:
                 id: { type: string }
                 name: { type: string }
-        routes: { type: array, maxItems: 4, items: { $ref: '#/components/schemas/CommuteRoute' } }
+        routes: { type: array, items: { $ref: '#/components/schemas/CommuteRoute' } }
 
     Visit:
       type: object
