@@ -19,6 +19,7 @@ type LandmarkRow = {
   estimated_visit_minutes: number
   visiting_hours: string
   story: Landmark['story']
+  geofence_radius_m?: number | null
 }
 
 type ProfileRow = {
@@ -64,6 +65,7 @@ const toLandmark = (row: LandmarkRow): Landmark => ({
   estimatedVisitMinutes: row.estimated_visit_minutes,
   visitingHours: row.visiting_hours,
   story: row.story,
+  geofenceRadiusMeters: row.geofence_radius_m ?? null,
 })
 
 const toProfile = (row: ProfileRow): Profile => ({
@@ -140,6 +142,7 @@ export function createSupabaseStore(db: SupabaseClient): DataStore {
         estimated_visit_minutes: landmark.estimatedVisitMinutes,
         visiting_hours: landmark.visitingHours,
         story: landmark.story,
+        geofence_radius_m: landmark.geofenceRadiusMeters ?? null,
       }
       const saved = check(await db.from('landmarks').upsert(row).select('*').single())
       return toLandmark(saved as LandmarkRow)
