@@ -49,6 +49,8 @@
 | `quests`, `quest_landmarks` | Thematic routes of 3–5 landmarks and the badge they unlock |
 | `visits` | Each engagement (scan, chat, manual check-in) and the XP it awarded |
 | `reviews` | Ratings and reviews (table ready, endpoints not built yet) |
+| `partners`, `partner_offers` | Partner stores, their secret QR token, and XP-priced discounts (API-only, no RLS policies). See [partner-rewards.md](partner-rewards.md) |
+| `redemptions` | Vouchers issued when a traveler spends XP; `profiles.xp_spent` tracks the total spent |
 
 Row Level Security is on for every table. Landmarks, quests and reviews are publicly readable;
 profiles and visits are readable only by their owner. All writes go through the API with the

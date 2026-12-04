@@ -1,6 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import type { Landmark, Profile, Quest, SavedPlace, Visit } from '../domain/types.js'
-import { DuplicateRewardError, type DataStore } from './store.js'
+import type { Landmark, PartnerOffer, Profile, Quest, Redemption, SavedPlace, StoredPartner, Visit } from '../domain/types.js'
+import { AlreadyRedeemedTodayError, DuplicateRewardError, InsufficientXpError, type DataStore } from './store.js'
 
 const UNIQUE_VIOLATION = '23505'
 const ONE_REWARD_PER_DAY_INDEX = 'visits_one_reward_per_day'
@@ -29,6 +29,7 @@ type ProfileRow = {
   bio: string | null
   language: Profile['language']
   xp: number
+  xp_spent: number
   streak_count: number
   last_active_date: string | null
   terms_accepted_at: string | null
@@ -74,6 +75,7 @@ const toProfile = (row: ProfileRow): Profile => ({
   bio: row.bio,
   language: row.language,
   xp: row.xp,
+  xpSpent: row.xp_spent ?? 0,
   streakCount: row.streak_count,
   lastActiveDate: row.last_active_date,
   termsAcceptedAt: row.terms_accepted_at,
@@ -94,6 +96,78 @@ const toSavedPlace = (row: SavedPlaceRow): SavedPlace => ({
   landmarkId: row.landmark_id,
   createdAt: row.created_at,
 })
+
+type PartnerRow = {
+  id: string
+  name: string
+  category: string
+  description: string
+  address: string
+  latitude: number
+  longitude: number
+  logo_url: string | null
+  qr_token: string
+  max_redeem_distance_meters: number | null
+}
+
+type PartnerOfferRow = {
+  id: string
+  partner_id: string
+  title: string
+  description: string
+  xp_cost: number
+  discount_type: PartnerOffer['discountType']
+  discount_value: number | string
+}
+
+type RedemptionRow = {
+  id: string
+  user_id: string
+  partner_id: string
+  offer_id: string
+  xp_spent: number
+  code: string
+  created_at: string
+  expires_at: string
+}
+
+const toPartner = (row: PartnerRow): StoredPartner => ({
+  id: row.id,
+  name: row.name,
+  category: row.category,
+  description: row.description,
+  address: row.address,
+  latitude: Number(row.latitude),
+  longitude: Number(row.longitude),
+  logoUrl: row.logo_url,
+  maxRedeemDistanceMeters: row.max_redeem_distance_meters,
+  qrToken: row.qr_token,
+})
+
+const toOffer = (row: PartnerOfferRow): PartnerOffer => ({
+  id: row.id,
+  partnerId: row.partner_id,
+  title: row.title,
+  description: row.description,
+  xpCost: row.xp_cost,
+  discountType: row.discount_type,
+  discountValue: Number(row.discount_value),
+})
+
+const toRedemption = (row: RedemptionRow): Redemption => ({
+  id: row.id,
+  userId: row.user_id,
+  partnerId: row.partner_id,
+  offerId: row.offer_id,
+  xpSpent: row.xp_spent,
+  code: row.code,
+  createdAt: row.created_at,
+  expiresAt: row.expires_at,
+})
+
+const PARTNER_COLUMNS =
+  'id, name, category, description, address, latitude, longitude, logo_url, qr_token, max_redeem_distance_meters'
+const REDEMPTION_COLUMNS = 'id, user_id, partner_id, offer_id, xp_spent, code, created_at, expires_at'
 
 function check<T>(result: { data: T; error: { message: string } | null }): T {
   if (result.error) throw new Error(`Supabase query failed: ${result.error.message}`)
@@ -233,6 +307,73 @@ export function createSupabaseStore(db: SupabaseClient): DataStore {
         throw new DuplicateRewardError()
       }
       return toVisit(check(result) as VisitRow)
+    },
+    async listPartners() {
+      const rows = check(await db.from('partners').select(PARTNER_COLUMNS).eq('active', true).order('name'))
+      return (rows as PartnerRow[]).map(toPartner)
+    },
+    async findPartnerByQrToken(qrToken) {
+      const row = check(
+        await db.from('partners').select(PARTNER_COLUMNS).eq('qr_token', qrToken).eq('active', true).maybeSingle(),
+      )
+      return row ? toPartner(row as PartnerRow) : null
+    },
+    async listPartnerOffers(partnerId) {
+      let query = db
+        .from('partner_offers')
+        .select('id, partner_id, title, description, xp_cost, discount_type, discount_value, partners!inner(active)')
+        .eq('active', true)
+        .eq('partners.active', true)
+        .order('xp_cost')
+      if (partnerId) query = query.eq('partner_id', partnerId)
+      const rows = check(await query)
+      return (rows as unknown as PartnerOfferRow[]).map(toOffer)
+    },
+    async listRedemptions(userId) {
+      const rows = check(
+        await db
+          .from('redemptions')
+          .select(REDEMPTION_COLUMNS)
+          .eq('user_id', userId)
+          .order('created_at', { ascending: false }),
+      )
+      return (rows as RedemptionRow[]).map(toRedemption)
+    },
+    async findRedemptionByKey(userId, idempotencyKey) {
+      const row = check(
+        await db
+          .from('redemptions')
+          .select(REDEMPTION_COLUMNS)
+          .eq('user_id', userId)
+          .eq('idempotency_key', idempotencyKey)
+          .maybeSingle(),
+      )
+      return row ? toRedemption(row as RedemptionRow) : null
+    },
+    async redeemOffer(input) {
+      // redeem_offer spends XP and inserts the redemption in one transaction
+      // (migration 20261205000000_partner_rewards.sql).
+      const result = check(
+        await db.rpc('redeem_offer', {
+          p_user_id: input.userId,
+          p_partner_id: input.partnerId,
+          p_offer_id: input.offerId,
+          p_xp_cost: input.xpSpent,
+          p_code: input.code,
+          p_idempotency_key: input.idempotencyKey,
+          p_expires_at: input.expiresAt,
+        }),
+      ) as
+        | { status: 'insufficient_xp' | 'already_redeemed_today' }
+        | { status: 'ok' | 'replayed'; redemption: RedemptionRow; profile: ProfileRow }
+      if (!('redemption' in result)) {
+        throw result.status === 'insufficient_xp' ? new InsufficientXpError() : new AlreadyRedeemedTodayError()
+      }
+      return {
+        redemption: toRedemption(result.redemption),
+        profile: toProfile(result.profile),
+        replayed: result.status === 'replayed',
+      }
     },
     async createUserAccount(input) {
       const { data, error } = await db.auth.admin.createUser({
