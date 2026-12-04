@@ -30,6 +30,12 @@ tags:
     description: Public transit directions to heritage landmarks
   - name: progress
     description: Profile, XP, quests and visits
+  - name: rewards
+    description: |
+      Partner rewards (ticket #56). Travelers spend XP on discounts at partner stores by
+      scanning the store's QR code, which encodes `https://<frontend>/partner/<qrToken>`.
+      Spending never lowers rank: `profile.xp` stays the lifetime total, and the spendable
+      balance is `xp - xpSpent`.
 
 paths:
   /health:
@@ -638,6 +644,131 @@ paths:
           description: Place removed
         '401': { $ref: '#/components/responses/Error' }
 
+  /v1/partners:
+    get:
+      operationId: listPartners
+      tags: [rewards]
+      summary: Active partner stores and their offers
+      description: Nearest first when `lat` and `lng` are sent (each then has `distanceMeters`), otherwise by name.
+      parameters:
+        - { name: lat, in: query, schema: { type: number, minimum: -90, maximum: 90 } }
+        - { name: lng, in: query, schema: { type: number, minimum: -180, maximum: 180 } }
+      responses:
+        '200':
+          description: Partners
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      allOf:
+                        - $ref: '#/components/schemas/Partner'
+                        - type: object
+                          required: [offers]
+                          properties:
+                            offers: { type: array, items: { $ref: '#/components/schemas/PartnerOffer' } }
+        '400': { $ref: '#/components/responses/Error' }
+
+  /v1/partners/by-qr/{token}:
+    get:
+      operationId: getPartnerByQr
+      tags: [rewards]
+      summary: The partner and offers behind a scanned QR code
+      description: |
+        `token` is the last path segment of the QR code's URL. Signed-in travelers also get
+        their spendable `xpBalance` and the offers they already redeemed today (PHT), which
+        can't be redeemed again until tomorrow.
+      parameters:
+        - { name: token, in: path, required: true, schema: { type: string } }
+      security: [{}, { bearerAuth: [] }]
+      responses:
+        '200':
+          description: Partner with offers
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [partner, offers, xpBalance, redeemedTodayOfferIds]
+                    properties:
+                      partner: { $ref: '#/components/schemas/Partner' }
+                      offers: { type: array, items: { $ref: '#/components/schemas/PartnerOffer' } }
+                      xpBalance: { type: [integer, 'null'], description: Null when signed out. }
+                      redeemedTodayOfferIds: { type: array, items: { type: string } }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /v1/redemptions:
+    post:
+      operationId: redeemOffer
+      tags: [rewards]
+      summary: Spend XP on a partner offer and get a voucher
+      description: |
+        Issues a voucher valid for 15 minutes that the traveler shows the cashier.
+
+        Send a new `idempotencyKey` (for example `crypto.randomUUID()`) for each confirm tap
+        and the same key on retries. A repeated key returns the first voucher with status 200
+        and spends nothing; it is not checked for location again.
+
+        Error codes:
+        - `400 location_required`: this partner needs `lat`/`lng`.
+        - `403 too_far`: farther than the partner allows; `details` has `distanceMeters` and `maxDistanceMeters`.
+        - `404 not_found`: unknown QR code, or the offer isn't one of this partner's.
+        - `409 insufficient_xp`: `details` has `xpBalance` and `xpCost`.
+        - `409 already_redeemed_today`: one redemption per offer per PHT day.
+        - `409 idempotency_key_reused`: the key was used for a different offer.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [qrToken, offerId, idempotencyKey]
+              properties:
+                qrToken: { type: string, pattern: '^[A-Za-z0-9_-]{8,64}$' }
+                offerId: { type: string, minLength: 1 }
+                idempotencyKey: { type: string, minLength: 8, maxLength: 100 }
+                lat: { type: number, minimum: -90, maximum: 90 }
+                lng: { type: number, minimum: -180, maximum: 180 }
+      responses:
+        '201':
+          description: Voucher issued
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RedemptionResult' }
+        '200':
+          description: Retry of an earlier request; the original voucher
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RedemptionResult' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /v1/me/redemptions:
+    get:
+      operationId: listMyRedemptions
+      tags: [rewards]
+      summary: The traveler's vouchers, newest first
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Vouchers; `active` ones can still be shown at the counter
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/Redemption' } }
+        '401': { $ref: '#/components/responses/Error' }
+
 components:
   parameters:
     LandmarkSearch: { name: q, in: query, schema: { type: string }, description: 'Matches name, district or category' }
@@ -786,7 +917,7 @@ components:
 
     Profile:
       type: object
-      required: [id, displayName, avatarUrl, nationality, bio, language, xp, streakCount, lastActiveDate, termsAcceptedAt]
+      required: [id, displayName, avatarUrl, nationality, bio, language, xp, xpSpent, streakCount, lastActiveDate, termsAcceptedAt]
       properties:
         id: { type: string }
         displayName: { type: string }
@@ -794,7 +925,8 @@ components:
         nationality: { type: [string, 'null'] }
         bio: { type: [string, 'null'] }
         language: { type: string, enum: [en, ceb] }
-        xp: { type: integer }
+        xp: { type: integer, description: Lifetime XP. Drives rank; spending never lowers it. }
+        xpSpent: { type: integer, description: XP spent on partner rewards. }
         streakCount: { type: integer }
         lastActiveDate: { type: [string, 'null'], format: date }
         termsAcceptedAt:
@@ -903,9 +1035,10 @@ components:
 
     Me:
       type: object
-      required: [profile, email, rank, stats, badges, recentVisits]
+      required: [profile, email, rank, xpBalance, stats, badges, recentVisits]
       properties:
         profile: { $ref: '#/components/schemas/Profile' }
+        xpBalance: { type: integer, description: 'Spendable XP for partner rewards: profile.xp - profile.xpSpent.' }
         email:
           type: [string, 'null']
           description: Email of the authenticated traveler, or null if the account has no email.
@@ -934,3 +1067,69 @@ components:
         landmarkId: { type: string }
         createdAt: { type: string, format: date-time }
         landmark: { $ref: '#/components/schemas/Landmark' }
+
+    Partner:
+      type: object
+      required: [id, name, category, description, address, latitude, longitude, logoUrl, maxRedeemDistanceMeters]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        category: { type: string, examples: [cafe, souvenir] }
+        description: { type: string }
+        address: { type: string }
+        latitude: { type: number }
+        longitude: { type: number }
+        logoUrl: { type: [string, 'null'] }
+        maxRedeemDistanceMeters:
+          type: [integer, 'null']
+          description: How close the traveler must be to redeem. Null means anywhere.
+        distanceMeters: { type: integer, description: Only when lat/lng were sent. }
+
+    PartnerOffer:
+      type: object
+      required: [id, partnerId, title, description, xpCost, discountType, discountValue]
+      properties:
+        id: { type: string }
+        partnerId: { type: string }
+        title: { type: string }
+        description: { type: string }
+        xpCost: { type: integer }
+        discountType: { type: string, enum: [percent, fixed] }
+        discountValue: { type: number, description: 'Percent off (1-100) or pesos off.' }
+
+    Redemption:
+      type: object
+      required: [id, userId, partnerId, offerId, xpSpent, code, createdAt, expiresAt, active, partner, offer]
+      properties:
+        id: { type: string }
+        userId: { type: string }
+        partnerId: { type: string }
+        offerId: { type: string }
+        xpSpent: { type: integer }
+        code: { type: string, description: 6 characters the cashier reads off the screen. }
+        createdAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+        active: { type: boolean, description: True until expiresAt. }
+        partner:
+          type: [object, 'null']
+          properties:
+            id: { type: string }
+            name: { type: string }
+            address: { type: string }
+        offer:
+          type: [object, 'null']
+          properties:
+            id: { type: string }
+            title: { type: string }
+            discountType: { type: string, enum: [percent, fixed] }
+            discountValue: { type: number }
+
+    RedemptionResult:
+      type: object
+      properties:
+        data:
+          type: object
+          required: [redemption, xpBalance]
+          properties:
+            redemption: { $ref: '#/components/schemas/Redemption' }
+            xpBalance: { type: integer, description: Spendable XP after this redemption. }

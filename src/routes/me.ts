@@ -1,10 +1,12 @@
 import { Router } from 'express'
 import { z } from 'zod'
 import type { AppContext } from '../context.js'
+import { xpBalance } from '../domain/rewards.js'
 import { rankFor } from '../domain/xp.js'
 import { notFound } from '../lib/errors.js'
 import { requireAuth } from '../middleware/auth.js'
 import { questProgress, recordEngagement } from '../services/progress.js'
+import { describeRedemptions } from '../services/rewards.js'
 
 const profileUpdate = z
   .object({
@@ -62,6 +64,8 @@ export function meRouter(ctx: AppContext) {
         profile,
         email: user.email,
         rank: rankFor(profile.xp),
+        // Spendable on partner rewards; rank above still uses lifetime xp.
+        xpBalance: xpBalance(profile),
         stats: {
           visitedCount: visitedIds.size,
           districtCoveragePercent: districts.size ? Math.round((visitedDistricts.size / districts.size) * 100) : 0,
@@ -98,6 +102,13 @@ export function meRouter(ctx: AppContext) {
         newBadges: result.newBadges,
       },
     })
+  })
+
+  // Partner reward vouchers, newest first (ticket #56).
+  router.get('/me/redemptions', async (req, res) => {
+    res.set('Cache-Control', 'private, no-store')
+    const redemptions = await ctx.store.listRedemptions(req.user!.id)
+    res.json({ data: await describeRedemptions(ctx.store, redemptions) })
   })
 
   // SRS 3.1.1.3.c, SRS 3.6.3.2: save places for bookmarks and offline access (task 38).

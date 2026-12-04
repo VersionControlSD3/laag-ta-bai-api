@@ -1,4 +1,4 @@
-import type { Landmark, Quest } from '../domain/types.js'
+import type { Landmark, PartnerOffer, Quest, StoredPartner } from '../domain/types.js'
 
 // Starter content used by the in-memory store and to generate supabase/seed.sql
 // (`npm run db:seed-sql`). Ratings, visit counts and story text are placeholders:
@@ -221,5 +221,66 @@ export const QUESTS: Quest[] = [
     description: 'Follow the waterfront where traders, explorers and defenders arrived.',
     badgeName: 'Lapu-Lapu Vanguard',
     landmarkIds: ['fort-san-pedro', 'museo-sugbo', 'magellans-cross'],
+  },
+]
+
+// Demo partner stores for partner rewards (ticket #56). These are fictional
+// businesses for testing and the demo, not real partners. Each qrToken is what
+// the store's printed QR code encodes, as https://<frontend>/partner/<qrToken>.
+// Set maxRedeemDistanceMeters to null to allow redeeming away from the store.
+export const PARTNERS: StoredPartner[] = [
+  {
+    id: 'demo-sugbo-kapehan',
+    name: 'Sugbo Kapehan (Demo Partner)',
+    category: 'cafe',
+    description: 'A demo coffee shop near Magellan’s Cross, used to test XP rewards.',
+    address: 'P. Burgos St., Cebu City (demo location)',
+    latitude: 10.29405,
+    longitude: 123.90245,
+    logoUrl: null,
+    maxRedeemDistanceMeters: 200,
+    qrToken: 'Jh6K3TSQebJOJy5W',
+  },
+  {
+    id: 'demo-parian-pasalubong',
+    name: 'Parian Pasalubong (Demo Partner)',
+    category: 'souvenir',
+    description: 'A demo souvenir shop in the Parian district, used to test XP rewards.',
+    address: 'Lopez Jaena St., Parian, Cebu City (demo location)',
+    latitude: 10.29872,
+    longitude: 123.90436,
+    logoUrl: null,
+    maxRedeemDistanceMeters: 200,
+    qrToken: 'SJgWyOxmwbyH641c',
+  },
+]
+
+export const PARTNER_OFFERS: PartnerOffer[] = [
+  {
+    id: 'demo-kapehan-10-off',
+    partnerId: 'demo-sugbo-kapehan',
+    title: '10% off any drink',
+    description: 'Valid for one drink.',
+    xpCost: 300,
+    discountType: 'percent',
+    discountValue: 10,
+  },
+  {
+    id: 'demo-kapehan-50-pesos',
+    partnerId: 'demo-sugbo-kapehan',
+    title: '₱50 off a meal',
+    description: 'Minimum spend of ₱250.',
+    xpCost: 500,
+    discountType: 'fixed',
+    discountValue: 50,
+  },
+  {
+    id: 'demo-pasalubong-15-off',
+    partnerId: 'demo-parian-pasalubong',
+    title: '15% off pasalubong',
+    description: 'Valid on one receipt.',
+    xpCost: 600,
+    discountType: 'percent',
+    discountValue: 15,
   },
 ]
