@@ -181,6 +181,8 @@ describe('GET /v1/landmarks/:id - Landmark Details API (Task 40)', () => {
         estimatedVisitMinutes: 60,
         visitingHours: '6:00 AM - 11:00 PM',
         story: fakeRow.story,
+        // No geofence_radius_m column value: the API default radius applies.
+        geofenceRadiusMeters: null,
       })
     })
 
