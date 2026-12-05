@@ -34,17 +34,19 @@ const stepSchema = z.object({
     }).optional(),
   }).optional(),
 })
-const responseSchema = z.object({
-  routes: z.array(z.object({
-    distanceMeters: z.number().nonnegative().default(0),
-    duration,
-    polyline: z.object({ encodedPolyline: z.string().optional() }).optional(),
-    localizedValues: z.object({ transitFare: z.object({ text: z.string() }).optional() }).optional(),
-    legs: z.array(z.object({ steps: z.array(stepSchema) })).min(1),
-  })).max(4).default([]),
+const routeSchema = z.object({
+  distanceMeters: z.number().nonnegative().default(0),
+  duration,
+  polyline: z.object({ encodedPolyline: z.string().optional() }).optional(),
+  localizedValues: z.object({ transitFare: z.object({ text: z.string().optional() }).optional() }).optional(),
+  legs: z.array(z.object({ steps: z.array(stepSchema) })).min(1),
 })
 
-function normalizeRoute(route: z.infer<typeof responseSchema>['routes'][number]) {
+const responseSchema = z.object({
+  routes: z.array(routeSchema).default([]),
+})
+
+function normalizeRoute(route: z.infer<typeof routeSchema>) {
   return {
     distanceMeters: route.distanceMeters,
     durationSeconds: Number.parseFloat(route.duration),
@@ -129,6 +131,15 @@ export function createGoogleRoutesService(
         const parsed = responseSchema.safeParse(body)
         if (!parsed.success) throw new HttpError(502, 'commute_provider_error', 'The transit provider returned an invalid response.')
         return parsed.data.routes.map(normalizeRoute)
+          .map((route) => ({
+            route,
+            walkingMeters: route.steps.reduce(
+              (total, step) => total + (step.travelMode === 'WALK' ? step.distanceMeters : 0),
+              0,
+            ),
+          }))
+          .sort((a, b) => a.walkingMeters - b.walkingMeters || a.route.durationSeconds - b.route.durationSeconds)
+          .map(({ route }) => route)
       } catch (error) {
         if (error instanceof HttpError) throw error
         if (signal.aborted) throw new HttpError(504, 'commute_timeout', 'The transit provider took too long to respond. Please try again.')
