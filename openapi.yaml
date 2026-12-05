@@ -393,9 +393,23 @@ paths:
         XP could not be recorded; the identified landmark is still returned in that case.
         A landmark Gemini recognizes outside the catalog is saved, unless it matches a nearby
         catalogued landmark by name, in which case that landmark is returned.
-        `status` values: `identified` (confidence >= 0.8 and within 500 m when GPS is sent),
-        `low_confidence`, `not_nearby`, `unrecognized`. For the last three, show `candidates`
-        (landmarks within 1 km) and retake guidance.
+        GPS is only used when it falls inside the Cebu service area (`inCebu`); from elsewhere,
+        or with GPS off, the photo alone decides and candidates carry no `distanceMeters`.
+
+        `status` values:
+        - `identified` (confidence >= 0.8). `geofenceVerified` is true when the traveller is inside
+          the landmark's geofence (`geofenceRadiusMeters`, default 250 m); only then is a visit
+          recorded and XP awarded. Otherwise it is a remote preview (internet or gallery photo,
+          GPS off, or away from the site): the landmark is returned, `progress` is null.
+        - `not_nearby`: the photo matches a landmark, but the traveller is in Cebu and inside a
+          different landmark's geofence. `candidates` lists the landmarks around them, then the match.
+        - `low_confidence`, `unrecognized`: no confident match.
+
+        For every status except `identified`, `candidates` holds 3 to 5 landmarks and
+        `candidateSource` says why: `geofence` (the traveller is inside a landmark's geofence;
+        closest first), `nearby` (within 2 km in Cebu; closest first), `visual_related` (looks like
+        the photo; used outside Cebu or with GPS off), `popular` (the photo shows no place).
+        Lists are topped up to 3 with image-related, then popular landmarks.
       security: [{}, { bearerAuth: [] }]
       requestBody:
         required: true
@@ -717,7 +731,10 @@ components:
         visitCount: { type: integer }
         estimatedVisitMinutes: { type: integer }
         visitingHours: { type: string }
-        distanceMeters: { type: integer, description: Present when lat/lng were supplied }
+        geofenceRadiusMeters:
+          type: [integer, 'null']
+          description: On-site radius for scan verification. Null or absent means the server default (250 m).
+        distanceMeters: { type: integer, description: 'Present when lat/lng were supplied (for scan candidates, only when the traveller is in Cebu)' }
 
     Landmark:
       allOf:
@@ -765,7 +782,21 @@ components:
         status: { type: string, enum: [identified, low_confidence, not_nearby, unrecognized] }
         confidence: { type: number, minimum: 0, maximum: 1 }
         landmark: { oneOf: [{ $ref: '#/components/schemas/Landmark' }, { type: 'null' }] }
-        candidates: { type: array, items: { $ref: '#/components/schemas/LandmarkSummary' } }
+        candidates: { type: array, maxItems: 5, items: { $ref: '#/components/schemas/LandmarkSummary' } }
+        candidateSource:
+          type: [string, 'null']
+          enum: [geofence, nearby, visual_related, popular, null]
+          description: Why `candidates` were suggested. Null when the scan is identified.
+        geofenceVerified:
+          type: boolean
+          description: True only for an identified scan made inside the landmark's geofence (an on-site visit).
+        inCebu:
+          type: [boolean, 'null']
+          description: Whether the submitted coordinates are in the Cebu service area. Null when GPS was not sent.
+        detectedHint:
+          type: [string, 'null']
+          maxLength: 80
+          description: Short description of what the photo shows (English), e.g. "Scenic mountain overlook". Null when unknown.
         progress: { oneOf: [{ $ref: '#/components/schemas/ProgressUpdate' }, { type: 'null' }] }
 
     ChatMessage:
