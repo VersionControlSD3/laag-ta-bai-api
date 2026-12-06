@@ -237,6 +237,24 @@ describe('GET /v1/me/redemptions', () => {
   })
 })
 
+describe('idempotency key reused for another offer in a race', () => {
+  it('is rejected when the other request commits after the early check', async () => {
+    const memory = createMemoryStore()
+    // The early lookup misses, as if the other request had not committed yet.
+    const store = { ...memory, findRedemptionByKey: async () => null }
+    await memory.getOrCreateProfile('u')
+    await memory.updateProfile('u', { xp: 1000 })
+    const idempotencyKey = crypto.randomUUID()
+    const input = { qrToken: kapehan.qrToken, idempotencyKey, origin: { latitude: kapehan.latitude, longitude: kapehan.longitude } }
+
+    await redeemOffer(store, { id: 'u' }, { ...input, offerId: 'demo-kapehan-10-off' })
+    const second = redeemOffer(store, { id: 'u' }, { ...input, offerId: 'demo-kapehan-50-pesos' })
+
+    await expect(second).rejects.toMatchObject({ status: 409, code: 'idempotency_key_reused' })
+    expect((await memory.getOrCreateProfile('u')).xpSpent).toBe(300)
+  })
+})
+
 describe('partners without a distance limit', () => {
   it('redeem without a location', async () => {
     const memory = createMemoryStore()

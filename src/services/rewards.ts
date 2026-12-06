@@ -34,6 +34,9 @@ export async function describeRedemptions(store: DataStore, redemptions: Redempt
   })
 }
 
+const keyReused = () =>
+  new HttpError(409, 'idempotency_key_reused', 'This idempotency key was already used for another offer')
+
 export type RedeemInput = {
   qrToken: string
   offerId: string
@@ -56,9 +59,7 @@ export async function redeemOffer(
 
   const earlier = await store.findRedemptionByKey(user.id, input.idempotencyKey)
   if (earlier) {
-    if (earlier.offerId !== input.offerId) {
-      throw new HttpError(409, 'idempotency_key_reused', 'This idempotency key was already used for another offer')
-    }
+    if (earlier.offerId !== input.offerId) throw keyReused()
     const [redemption] = await describeRedemptions(store, [earlier], now)
     return { redemption: redemption!, xpBalance: xpBalance(profile), replayed: true }
   }
@@ -91,6 +92,10 @@ export async function redeemOffer(
       idempotencyKey: input.idempotencyKey,
       expiresAt: new Date(now.getTime() + VOUCHER_TTL_MINUTES * 60_000).toISOString(),
     })
+    // A concurrent request with the same key can commit between the check
+    // above and this call; the store then replays that request's voucher,
+    // which may be for another offer. Nothing was spent by this request.
+    if (result.replayed && result.redemption.offerId !== offer.id) throw keyReused()
     const [redemption] = await describeRedemptions(store, [result.redemption], now)
     return { redemption: redemption!, xpBalance: xpBalance(result.profile), replayed: result.replayed }
   } catch (error) {

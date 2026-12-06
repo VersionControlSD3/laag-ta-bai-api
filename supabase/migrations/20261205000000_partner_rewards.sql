@@ -70,6 +70,8 @@ alter table public.redemptions enable row level security;
 -- Spend XP and record the redemption in one transaction. Returns
 -- {"status": "ok" | "replayed", "redemption", "profile"} or
 -- {"status": "insufficient_xp" | "already_redeemed_today"}.
+-- A replay returns the key's existing redemption even if it is for another
+-- offer; the API compares offer_id and answers 409 idempotency_key_reused.
 create or replace function public.redeem_offer(
   p_user_id uuid,
   p_partner_id text,
