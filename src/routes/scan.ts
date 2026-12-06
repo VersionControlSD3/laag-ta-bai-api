@@ -3,8 +3,10 @@ import multer from 'multer'
 import { rateLimit } from 'express-rate-limit'
 import { z } from 'zod'
 import type { AppContext } from '../context.js'
-import { distanceMeters } from '../domain/geo.js'
-import { LANDMARK_CATEGORIES, type Landmark } from '../domain/types.js'
+import { distanceMeters, type Coordinates } from '../domain/geo.js'
+import { isInCebu, isInsideGeofence, NEARBY_RADIUS_METERS } from '../domain/geofence.js'
+import { LANDMARK_CATEGORIES, type Landmark, type LandmarkSummary } from '../domain/types.js'
+import type { Identification } from '../lib/ai.js'
 import { badRequest, HttpError } from '../lib/errors.js'
 import { optionalAuth } from '../middleware/auth.js'
 import { tryRecordEngagement } from '../services/progress.js'
@@ -15,8 +17,64 @@ import { toSummary } from './landmarks.js'
 export const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/heic', 'image/heif']
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 export const MIN_CONFIDENCE = 0.8 // SRS 3.1.1.2.c
-export const PROXIMITY_METERS = 500 // SRS 3.1.1.2.b
-export const CANDIDATE_RADIUS_METERS = 1000 // SRS 3.1.1.2.c
+/** Non-identified scans always suggest between MIN_CANDIDATES and MAX_CANDIDATES landmarks. */
+export const MIN_CANDIDATES = 3
+export const MAX_CANDIDATES = 5
+
+export type CandidateSource = 'geofence' | 'nearby' | 'visual_related' | 'popular'
+
+/** Same order as GET /v1/landmarks/popular. */
+function byPopularity(a: Landmark, b: Landmark): number {
+  return b.rating - a.rating || b.visitCount - a.visitCount || a.id.localeCompare(b.id)
+}
+
+/**
+ * Landmarks to offer when a scan is not identified (ClickUp #53).
+ * `local` is the traveller's position only when they are in Cebu; elsewhere, or
+ * with GPS off, distances are ignored and the photo itself decides.
+ */
+export function suggestCandidates(
+  landmarks: Landmark[],
+  local: Coordinates | undefined,
+  identification: Pick<Identification, 'relatedLandmarkIds' | 'depictsPlace'>,
+  guess: Landmark | null,
+): { source: CandidateSource; candidates: LandmarkSummary[] } {
+  const byId = new Map(landmarks.map((l) => [l.id, l]))
+  const related = [guess?.id, ...(identification.relatedLandmarkIds ?? [])]
+    .map((id) => (id ? byId.get(id) : undefined))
+    .filter((l): l is Landmark => !!l)
+  const popular = [...landmarks].sort(byPopularity)
+
+  let source: CandidateSource
+  let primary: Landmark[]
+  const geofenced = local ? landmarks.filter((l) => isInsideGeofence(local, l)) : []
+  const nearby = local
+    ? landmarks.filter((l) => !geofenced.includes(l) && distanceMeters(local, l) <= NEARBY_RADIUS_METERS)
+    : []
+  const closest = (a: Landmark, b: Landmark) => distanceMeters(local!, a) - distanceMeters(local!, b)
+  if (geofenced.length) {
+    source = 'geofence'
+    primary = [...geofenced.sort(closest), ...nearby.sort(closest)]
+  } else if (nearby.length) {
+    source = 'nearby'
+    primary = nearby.sort(closest)
+  } else if (identification.depictsPlace !== false && related.length) {
+    source = 'visual_related'
+    primary = related
+  } else {
+    source = 'popular'
+    primary = popular
+  }
+
+  // Top up to MIN_CANDIDATES with image-related, then popular landmarks.
+  const picked: Landmark[] = []
+  for (const l of [...primary, ...related, ...popular]) {
+    if (picked.length >= MAX_CANDIDATES) break
+    if (picked.length >= MIN_CANDIDATES && !primary.includes(l)) break
+    if (!picked.includes(l)) picked.push(l)
+  }
+  return { source, candidates: picked.map((l) => toSummary(l, local)) }
+}
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -126,10 +184,13 @@ export function scanRouter(ctx: AppContext) {
     }
     const { lat, lng } = scanBody.parse(req.body)
     const origin = lat !== undefined && lng !== undefined ? { latitude: lat, longitude: lng } : undefined
+    const inCebu = origin ? isInCebu(origin) : null
+    // GPS is only meaningful inside Cebu; an internet photo scanned from abroad is judged on the image alone.
+    const local = origin && inCebu ? origin : undefined
 
     const landmarks = await ctx.store.listLandmarks()
-    const ordered = origin
-      ? [...landmarks].sort((a, b) => distanceMeters(origin, a) - distanceMeters(origin, b))
+    const ordered = local
+      ? [...landmarks].sort((a, b) => distanceMeters(local, a) - distanceMeters(local, b))
       : landmarks
 
     let result
@@ -157,8 +218,8 @@ export function scanRouter(ctx: AppContext) {
           .replace(/[^a-z0-9]+/g, '-')
           .replace(/(^-|-$)/g, '') || `landmark-${Date.now()}`
 
-      const latitude = origin?.latitude ?? finiteOr(result.discovered.latitude, 10.3157)
-      const longitude = origin?.longitude ?? finiteOr(result.discovered.longitude, 123.8854)
+      const latitude = local?.latitude ?? finiteOr(result.discovered.latitude, 10.3157)
+      const longitude = local?.longitude ?? finiteOr(result.discovered.longitude, 123.8854)
       const existing =
         (await ctx.store.getLandmark(slug)) ??
         // The full catalog, not the first page used for the candidate list,
@@ -197,20 +258,28 @@ export function scanRouter(ctx: AppContext) {
     }
 
     let status: 'identified' | 'low_confidence' | 'not_nearby' | 'unrecognized'
-    if (!match) status = 'unrecognized'
-    else if (result.confidence < MIN_CONFIDENCE) status = 'low_confidence'
-    else if (origin && distanceMeters(origin, match) > PROXIMITY_METERS) status = 'not_nearby'
-    else status = 'identified'
-
-    const candidates =
-      status === 'identified'
-        ? []
-        : (origin ? ordered.filter((l) => distanceMeters(origin, l) <= CANDIDATE_RADIUS_METERS) : [])
-            .slice(0, 5)
-            .map((l) => toSummary(l, origin))
+    let suggestion: ReturnType<typeof suggestCandidates> | null = null
+    const geofenceVerified = !!(match && local && isInsideGeofence(local, match))
+    if (match && result.confidence >= MIN_CONFIDENCE) {
+      // In Cebu and standing inside a different landmark's geofence: the photo may be of where they
+      // are, so ask, offering the visual match as well. Otherwise it is a remote preview: the story
+      // opens, but only an on-site (geofence-verified) scan earns visit XP.
+      const here = local && !geofenceVerified ? landmarks.filter((l) => l.id !== match.id && isInsideGeofence(local, l)) : []
+      if (here.length) {
+        status = 'not_nearby'
+        const around = suggestCandidates(landmarks, local, { relatedLandmarkIds: [match.id] }, null)
+        const withMatch = around.candidates.filter((c) => c.id !== match.id).slice(0, MAX_CANDIDATES - 1)
+        suggestion = { source: 'geofence', candidates: [...withMatch, toSummary(match, local)] }
+      } else {
+        status = 'identified'
+      }
+    } else {
+      status = match ? 'low_confidence' : 'unrecognized'
+      suggestion = suggestCandidates(landmarks, local, result, match)
+    }
 
     const engagement =
-      status === 'identified' && match && req.user
+      status === 'identified' && geofenceVerified && match && req.user
         ? await tryRecordEngagement(ctx.store, req.user.id, match.id, 'scan', { displayName: req.user.displayName })
         : null
 
@@ -220,7 +289,11 @@ export function scanRouter(ctx: AppContext) {
         status,
         confidence: result.confidence,
         landmark: status === 'identified' ? match : null,
-        candidates,
+        candidates: suggestion?.candidates ?? [],
+        candidateSource: suggestion?.source ?? null,
+        geofenceVerified: status === 'identified' && geofenceVerified,
+        inCebu,
+        detectedHint: result.detectedHint ?? null,
         progress: engagement && {
           xpAwarded: engagement.xpAwarded,
           rank: engagement.rank,

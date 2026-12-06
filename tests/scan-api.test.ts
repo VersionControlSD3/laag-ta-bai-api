@@ -174,10 +174,13 @@ describe('POST /v1/scan - Scan-to-Story API', () => {
       expect(res.body.data.candidates.length).toBeGreaterThan(0)
     })
 
-    it('returns empty candidates array when no landmarks are within 1km', async () => {
+    it('suggests image-related landmarks without distances when scanned from outside Cebu', async () => {
       vi.spyOn(ctx.ai, 'identifyLandmark').mockResolvedValue({
         landmarkId: null,
         confidence: 0.1,
+        relatedLandmarkIds: ['taoist-temple', 'heritage-of-cebu-monument'],
+        detectedHint: 'Scenic mountain overlook',
+        depictsPlace: true,
       })
 
       const res = await request(app)
@@ -187,8 +190,166 @@ describe('POST /v1/scan - Scan-to-Story API', () => {
         .attach('image', PNG_IMAGE, { filename: 'photo.png', contentType: 'image/png' })
 
       expect(res.status).toBe(200)
-      expect(res.body.data.status).toBe('unrecognized')
-      expect(res.body.data.candidates).toEqual([])
+      expect(res.body.data).toMatchObject({
+        status: 'unrecognized',
+        candidateSource: 'visual_related',
+        inCebu: false,
+        geofenceVerified: false,
+        detectedHint: 'Scenic mountain overlook',
+      })
+      const candidates = res.body.data.candidates as { id: string; distanceMeters?: number }[]
+      expect(candidates.slice(0, 2).map((c) => c.id)).toEqual(['taoist-temple', 'heritage-of-cebu-monument'])
+      // Topped up to three, and no "570 km away" distances.
+      expect(candidates.length).toBeGreaterThanOrEqual(3)
+      expect(candidates.length).toBeLessThanOrEqual(5)
+      expect(candidates.every((c) => c.distanceMeters === undefined)).toBe(true)
+    })
+  })
+
+  describe('Geofencing & fallback alternatives (#53)', () => {
+    // Inside Cebu, about 1.3 km from the old-town cluster and 3.8 km from the Taoist Temple.
+    const IN_CEBU_NEAR_TOWN = { lat: '10.3050', lng: '123.8930' }
+    // Inside Cebu (Mactan) but more than 2 km from every catalogued landmark.
+    const IN_CEBU_FAR = { lat: '10.3100', lng: '124.0200' }
+    const MANILA = { lat: '14.5995', lng: '120.9842' }
+
+    async function scan(coords?: { lat: string; lng: string }, withAuth = true) {
+      let req = request(app).post('/v1/scan')
+      if (withAuth) req = req.set(auth)
+      if (coords) req = req.field('lat', coords.lat).field('lng', coords.lng)
+      return req.attach('image', PNG_IMAGE, { filename: 'photo.png', contentType: 'image/png' })
+    }
+
+    it('1. on-site match: geofence-verified and awards visit XP', async () => {
+      vi.spyOn(ctx.ai, 'identifyLandmark').mockResolvedValue({ landmarkId: 'magellans-cross', confidence: 0.95 })
+      const res = await scan(AT_MAGELLAN)
+      expect(res.body.data).toMatchObject({
+        status: 'identified',
+        geofenceVerified: true,
+        inCebu: true,
+        candidateSource: null,
+        candidates: [],
+      })
+      expect(res.body.data.progress.xpAwarded).toBe(50)
+    })
+
+    it.each([
+      ['GPS off', undefined, null],
+      ['outside Cebu', MANILA, false],
+      ['in Cebu but outside the geofence', IN_CEBU_FAR, true],
+    ] as const)('2. remote match (%s): returns the landmark as a preview without XP', async (_label, coords, inCebu) => {
+      vi.spyOn(ctx.ai, 'identifyLandmark').mockResolvedValue({ landmarkId: 'taoist-temple', confidence: 0.93 })
+      const recordReward = vi.spyOn(ctx.store, 'recordReward')
+      const res = await scan(coords)
+      expect(res.body.data).toMatchObject({
+        status: 'identified',
+        geofenceVerified: false,
+        inCebu,
+        candidates: [],
+      })
+      expect(res.body.data.landmark.id).toBe('taoist-temple')
+      expect(res.body.data.progress).toBeNull()
+      expect(recordReward).not.toHaveBeenCalled()
+    })
+
+    it('honours a per-landmark geofence radius', async () => {
+      const temple = (await ctx.store.getLandmark('taoist-temple'))!
+      await ctx.store.saveLandmark({ ...temple, geofenceRadiusMeters: 5000 })
+      vi.spyOn(ctx.ai, 'identifyLandmark').mockResolvedValue({ landmarkId: 'taoist-temple', confidence: 0.93 })
+      const res = await scan(IN_CEBU_NEAR_TOWN)
+      expect(res.body.data.geofenceVerified).toBe(true)
+      expect(res.body.data.progress.xpAwarded).toBe(50)
+    })
+
+    it('asks when the photo matches one landmark but the traveller stands inside another geofence', async () => {
+      vi.spyOn(ctx.ai, 'identifyLandmark').mockResolvedValue({ landmarkId: 'taoist-temple', confidence: 0.95 })
+      const res = await scan(AT_MAGELLAN)
+      expect(res.body.data).toMatchObject({ status: 'not_nearby', candidateSource: 'geofence', inCebu: true })
+      const ids = res.body.data.candidates.map((c: { id: string }) => c.id)
+      expect(ids[0]).toBe('magellans-cross')
+      // The visual match is still offered, last.
+      expect(ids.at(-1)).toBe('taoist-temple')
+      expect(ids.length).toBeLessThanOrEqual(5)
+    })
+
+    it('3a. no match inside a geofence: that landmark first, ordered by distance', async () => {
+      vi.spyOn(ctx.ai, 'identifyLandmark').mockResolvedValue({ landmarkId: null, confidence: 0.3 })
+      const res = await scan(AT_MAGELLAN)
+      expect(res.body.data.candidateSource).toBe('geofence')
+      const candidates = res.body.data.candidates as { id: string; distanceMeters: number }[]
+      expect(candidates[0]?.id).toBe('magellans-cross')
+      const distances = candidates.map((c) => c.distanceMeters)
+      expect(distances).toEqual([...distances].sort((a, b) => a - b))
+    })
+
+    it('3b. no match in Cebu outside every geofence: nearby landmarks with distances', async () => {
+      vi.spyOn(ctx.ai, 'identifyLandmark').mockResolvedValue({ landmarkId: null, confidence: 0.3 })
+      const res = await scan(IN_CEBU_NEAR_TOWN)
+      expect(res.body.data.candidateSource).toBe('nearby')
+      const candidates = res.body.data.candidates as { distanceMeters: number }[]
+      expect(candidates.length).toBeGreaterThanOrEqual(3)
+      expect(candidates[0]?.distanceMeters).toBeLessThanOrEqual(2000)
+    })
+
+    it('4a. GPS off, unsupported spot (e.g. Tops Cebu): image-related landmarks', async () => {
+      vi.spyOn(ctx.ai, 'identifyLandmark').mockResolvedValue({
+        landmarkId: null,
+        confidence: 0.4,
+        relatedLandmarkIds: ['taoist-temple'],
+        detectedHint: 'Scenic mountain overlook',
+        depictsPlace: true,
+      })
+      const res = await scan()
+      expect(res.body.data).toMatchObject({
+        status: 'unrecognized',
+        candidateSource: 'visual_related',
+        inCebu: null,
+        detectedHint: 'Scenic mountain overlook',
+      })
+      expect(res.body.data.candidates[0].id).toBe('taoist-temple')
+      expect(res.body.data.candidates.length).toBeGreaterThanOrEqual(3)
+    })
+
+    it('4b. a photo with no place in it suggests popular landmarks', async () => {
+      vi.spyOn(ctx.ai, 'identifyLandmark').mockResolvedValue({
+        landmarkId: null,
+        confidence: 0.05,
+        relatedLandmarkIds: ['taoist-temple'],
+        detectedHint: 'Plate of food',
+        depictsPlace: false,
+      })
+      const res = await scan(MANILA)
+      expect(res.body.data).toMatchObject({ candidateSource: 'popular', detectedHint: 'Plate of food' })
+      const ratings = res.body.data.candidates.map((c: { rating: number }) => c.rating)
+      expect(ratings).toEqual([...ratings].sort((a, b) => b - a))
+      expect(res.body.data.candidates).toHaveLength(5)
+    })
+
+    it('offers a low-confidence guess first among image-related landmarks', async () => {
+      vi.spyOn(ctx.ai, 'identifyLandmark').mockResolvedValue({ landmarkId: 'fort-san-pedro', confidence: 0.6 })
+      const res = await scan()
+      expect(res.body.data).toMatchObject({ status: 'low_confidence', candidateSource: 'visual_related' })
+      expect(res.body.data.candidates[0].id).toBe('fort-san-pedro')
+    })
+
+    it('does not save a discovered landmark at the traveller position when they are outside Cebu', async () => {
+      vi.spyOn(ctx.ai, 'identifyLandmark').mockResolvedValue({
+        landmarkId: null,
+        confidence: 0.92,
+        discovered: {
+          name: 'Cebu Provincial Capitol',
+          category: 'monument',
+          district: 'Capitol Site, Cebu City',
+          latitude: 10.3168,
+          longitude: 123.8907,
+          story: { about: 'A.', significance: 'S.', architecture: 'Ar.', trivia: 'T.' },
+        },
+      })
+      const res = await scan(MANILA)
+      expect(res.body.data.status).toBe('identified')
+      expect(res.body.data.landmark).toMatchObject({ latitude: 10.3168, longitude: 123.8907 })
+      expect(res.body.data.geofenceVerified).toBe(false)
+      expect(res.body.data.progress).toBeNull()
     })
   })
 

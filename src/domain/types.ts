@@ -25,6 +25,8 @@ export type Landmark = {
   estimatedVisitMinutes: number
   visitingHours: string
   story: LandmarkStory
+  /** On-site radius for scan verification; null or absent means DEFAULT_GEOFENCE_METERS. */
+  geofenceRadiusMeters?: number | null
   distanceMeters?: number
 }
 

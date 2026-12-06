@@ -37,7 +37,8 @@ describe('Google transit adapter', () => {
     expect(init?.headers).toMatchObject({ 'X-Goog-Api-Key': 'server-secret' })
     expect(JSON.parse(init!.body as string)).toMatchObject({
       origin: { location: { latLng: origin } }, destination: { location: { latLng: destination } },
-      travelMode: 'TRANSIT', departureTime: '2026-10-31T01:00:00Z', transitPreferences: { routingPreference: 'FEWER_TRANSFERS' },
+      travelMode: 'TRANSIT', computeAlternativeRoutes: true,
+      departureTime: '2026-10-31T01:00:00Z', transitPreferences: { routingPreference: 'FEWER_TRANSFERS' },
     })
     expect(routes[0]).toMatchObject({ distanceMeters: 2500, durationSeconds: 720, encodedPolyline: 'encoded-path', fareText: 'PHP 20.00' })
     expect(routes[0]!.steps[0]).toMatchObject({ travelMode: 'WALK', durationSeconds: 90, transit: null })
@@ -49,8 +50,8 @@ describe('Google transit adapter', () => {
     await expect(createGoogleRoutesService('key', { fetchImpl }).findRoutes(input)).resolves.toEqual([])
   })
 
-  it('preserves unknown fares as null rather than zero', async () => {
-    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(json({ routes: [{ ...googleRoute, localizedValues: {} }] }))
+  it.each([{}, { transitFare: {} }])('returns a null fare when Google omits the fare text (%j)', async (localizedValues) => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(json({ routes: [{ ...googleRoute, localizedValues }] }))
     const routes = await createGoogleRoutesService('key', { fetchImpl }).findRoutes(input)
     expect(routes[0]!.fareText).toBeNull()
   })
@@ -106,14 +107,30 @@ describe('POST /v1/commute', () => {
     expect(res.headers['cache-control']).toBe('no-store')
   })
 
-  it('returns ok for a route result', async () => {
+  it('ranks all six routes by total walking distance, then by commute time', async () => {
     const ctx = createContext(loadEnv())
-    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(json({ routes: [googleRoute] }))
+    const alternatives = [
+      { seconds: 600, walkingMeters: 180 },
+      { seconds: 660, walkingMeters: 100 },
+      { seconds: 750, walkingMeters: 30 },
+      { seconds: 780, walkingMeters: 60 },
+      { seconds: 810, walkingMeters: 65 },
+    ].map(({ seconds, walkingMeters }) => ({
+      ...googleRoute,
+      duration: `${seconds}s`,
+      legs: [{ steps: [
+        googleRoute.legs[0]!.steps[1],
+        { travelMode: 'WALK', distanceMeters: walkingMeters },
+        { travelMode: 'WALK', distanceMeters: 40 },
+      ] }],
+    }))
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(json({ routes: [googleRoute, ...alternatives] }))
     ctx.commute = createGoogleRoutesService('key', { fetchImpl })
     const res = await request(createApp(ctx)).post('/v1/commute').send(body)
     expect(res.status).toBe(200)
     expect(res.body.data.status).toBe('ok')
-    expect(res.body.data.routes[0].durationSeconds).toBe(720)
+    expect(res.body.data.routes.map((route: { durationSeconds: number }) => route.durationSeconds))
+      .toEqual([750, 720, 780, 810, 660, 600])
   })
 
   it('reports missing configuration rather than fabricating directions', async () => {

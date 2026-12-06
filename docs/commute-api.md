@@ -9,11 +9,13 @@ it uses the current time. A timestamp outside the window returns HTTP 400
 before contacting Google. Available routes still depend on the transit schedule.
 Optional `preference` is `LESS_WALKING` or `FEWER_TRANSFERS`.
 
-The Google Routes adapter requests TRANSIT and returns up to four routes containing
-meters, seconds, encoded polyline, walking/transit steps, stop names, line names/codes,
+The Google Routes adapter requests TRANSIT with alternatives and returns every route
+Google supplies, sorted by total walking distance and then total journey time.
+The first route is the primary suggestion. Each route includes meters, seconds, encoded polyline,
+walking/transit steps, stop names, line names/codes,
 arrival/departure times, agency attribution, and localized fare text where provided.
 Unknown fare is `null`, not zero. Missing coverage returns `status: no_routes` and
-`routes: []`; successful routing returns `status: ok`.
+`routes: []`. Successful routing returns `status: ok` and the available `routes`.
 
 Setup:
 
