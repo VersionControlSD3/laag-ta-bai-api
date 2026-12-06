@@ -15,6 +15,7 @@ import { commuteRouter } from './routes/commute.js'
 import { healthRouter } from './routes/health.js'
 import { landmarksRouter } from './routes/landmarks.js'
 import { meRouter } from './routes/me.js'
+import { partnersRouter } from './routes/partners.js'
 import { questsRouter } from './routes/quests.js'
 import { scanRouter } from './routes/scan.js'
 
@@ -56,6 +57,7 @@ export function createApp(ctx: AppContext = createContext(loadEnv()), app = expr
   v1.use(chatRouter(ctx))
   v1.use(commuteRouter(ctx))
   v1.use(meRouter(ctx))
+  v1.use(partnersRouter(ctx))
   app.use('/v1', v1)
 
   app.use(notFoundHandler)
