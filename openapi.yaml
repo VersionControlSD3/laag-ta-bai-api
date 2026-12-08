@@ -64,6 +64,11 @@ paths:
       description: |
         Returns 409 (`conflict`) when the email already has an account, confirmed or not, including
         Google accounts. The check runs before Supabase, which would otherwise hide the duplicate.
+
+        Bug #24: `nationality`, `bio` and `acceptTerms` from the sign-up form are saved on the new
+        profile at once (the server stamps `termsAcceptedAt`), so `GET /v1/me` returns them wherever
+        the email is confirmed (another browser, an in-app mail browser or another device). The date
+        of birth is only used for the app's 18+ check and is never sent.
       requestBody:
         required: true
         content:
@@ -75,6 +80,18 @@ paths:
                 email: { type: string, format: email }
                 password: { type: string, minLength: 8 }
                 displayName: { type: string, minLength: 1, maxLength: 60 }
+                nationality: { type: [string, 'null'], maxLength: 60 }
+                bio: { type: [string, 'null'], maxLength: 280 }
+                acceptTerms:
+                  type: boolean
+                  const: true
+                  description: The Terms and Privacy Policy checkbox. The server records the time.
+                emailRedirectTo:
+                  type: string
+                  format: uri
+                  description: |
+                    Page the confirmation link opens, e.g. `https://<frontend>/onboarding`. Ignored unless
+                    its origin is one of the API's allowed CORS origins (and Supabase's redirect allow list).
       responses:
         '201':
           description: User registered successfully

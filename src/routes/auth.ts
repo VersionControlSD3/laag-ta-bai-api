@@ -12,7 +12,40 @@ const signupSchema = z.object({
   email: z.string().trim().email(),
   password: z.string().min(8, 'Password must be at least 8 characters'),
   displayName: z.string().trim().min(1, 'Display name is required').max(60),
+  // Bug #24: the sign-up form already collects these, so save them with the account instead of
+  // waiting for a browser-local PATCH /v1/me after confirmation (lost in another browser or device).
+  // Date of birth is only for the 18+ check in the app and is never sent (DPA proportionality).
+  nationality: z.string().trim().max(60).nullable().optional(),
+  bio: z.string().trim().max(280).nullable().optional(),
+  // The Terms checkbox on the form. The server stamps the time; clients can't send one.
+  acceptTerms: z.literal(true).optional(),
+  // Where the confirmation link lands (e.g. https://<frontend>/onboarding). Only used when its
+  // origin is an allowed CORS origin; Supabase also checks its own redirect allow list.
+  emailRedirectTo: z.url({ protocol: /^https?$/ }).optional(),
 })
+
+type SignupInput = z.infer<typeof signupSchema>
+
+/** The redirect URL when its origin is one of the app's own (CORS) origins, else undefined. */
+function allowedRedirect(url: string | undefined, origins: string[]): string | undefined {
+  const parsed = url ? URL.parse(url) : null
+  return parsed && origins.includes(parsed.origin) ? url : undefined
+}
+
+/**
+ * Bug #24: persist the profile fields from the sign-up form on the new account, so GET /v1/me
+ * returns them (and a non-null termsAcceptedAt) wherever the email is confirmed.
+ */
+async function saveSignupProfile(ctx: AppContext, userId: string, input: SignupInput) {
+  const update: { nationality?: string | null; bio?: string | null; termsAcceptedAt?: string } = {}
+  if (input.nationality !== undefined) update.nationality = input.nationality || null
+  if (input.bio !== undefined) update.bio = input.bio || null
+  if (input.acceptTerms) update.termsAcceptedAt = new Date().toISOString()
+  if (Object.keys(update).length === 0) return
+  // The on_auth_user_created trigger normally creates the row; this covers a missing one.
+  await ctx.store.getOrCreateProfile(userId, { displayName: input.displayName })
+  await ctx.store.updateProfile(userId, update)
+}
 
 const emailStatusSchema = z.object({ email: z.string().trim().email() })
 
@@ -56,17 +89,21 @@ export function authRouter(ctx: AppContext) {
 
   // Issue #6: Sign Up API
   router.post('/auth/signup', async (req, res) => {
-    const { email, password, displayName } = signupSchema.parse(req.body)
+    const input = signupSchema.parse(req.body)
+    const { email, password, displayName } = input
 
     const authClient = sessionClient(ctx)
     if (authClient) {
       // Supabase would answer a taken email as if it were new (and email the owner), so check first.
       if (await ctx.store.isEmailRegistered(email)) throw conflict(EMAIL_TAKEN)
+      const emailRedirectTo = allowedRedirect(input.emailRedirectTo, ctx.corsOrigins)
       const { data, error } = await authClient.auth.signUp({
         email,
         password,
         options: {
+          // Only display_name goes in auth metadata; profile fields are saved on the profile row below.
           data: { display_name: displayName },
+          ...(emailRedirectTo ? { emailRedirectTo } : {}),
         },
       })
 
@@ -82,6 +119,14 @@ export function authRouter(ctx: AppContext) {
 
       const user = data.user
       const session = data.session
+
+      if (user) {
+        // The account exists now; a profile write failure must not turn the sign-up into an error
+        // (a retry would hit 409). The app still records Terms with PATCH /v1/me as a fallback.
+        await saveSignupProfile(ctx, user.id, input).catch((profileError: unknown) => {
+          console.error('Saving the sign-up profile failed', profileError)
+        })
+      }
 
       return res.status(201).json({
         data: {
@@ -117,6 +162,7 @@ export function authRouter(ctx: AppContext) {
       passwordHash,
       displayName,
     })
+    await saveSignupProfile(ctx, user.id, input)
 
     return res.status(201).json({
       data: {

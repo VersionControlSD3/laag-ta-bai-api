@@ -68,6 +68,45 @@ describe('GET /v1/me', () => {
   })
 })
 
+describe('POST /v1/auth/signup saves the sign-up profile (bug #24)', () => {
+  it('records nationality, bio and Terms acceptance on the new account', async () => {
+    const app = createApp(createContext(loadEnv()))
+    const signup = await request(app).post('/v1/auth/signup').send({
+      email: 'maria@example.test',
+      password: 'Test password 2026',
+      displayName: 'Maria',
+      nationality: 'Filipino',
+      bio: 'Heritage walker',
+      acceptTerms: true,
+    })
+    expect(signup.status).toBe(201)
+
+    const me = await request(app).get('/v1/me').set('Authorization', `Bearer ${signup.body.data.session.accessToken}`)
+    expect(me.body.data.profile).toMatchObject({ nationality: 'Filipino', bio: 'Heritage walker' })
+    expect(new Date(me.body.data.profile.termsAcceptedAt).toString()).not.toBe('Invalid Date')
+    expect(me.body.data.profile).not.toHaveProperty('dateOfBirth')
+  })
+
+  it('leaves Terms unaccepted when the client does not accept them', async () => {
+    const app = createApp(createContext(loadEnv()))
+    const signup = await request(app).post('/v1/auth/signup')
+      .send({ email: 'old.client@example.test', password: 'Test password 2026', displayName: 'Old client' })
+    const me = await request(app).get('/v1/me').set('Authorization', `Bearer ${signup.body.data.session.accessToken}`)
+    expect(me.body.data.profile).toMatchObject({ nationality: null, bio: null, termsAcceptedAt: null })
+  })
+
+  it('rejects acceptTerms other than true and a client timestamp', async () => {
+    const app = createApp(createContext(loadEnv()))
+    const base = { password: 'Test password 2026', displayName: 'Someone' }
+    expect((await request(app).post('/v1/auth/signup').send({ ...base, email: 'a@example.test', acceptTerms: false })).status).toBe(400)
+    expect((await request(app).post('/v1/auth/signup').send({ ...base, email: 'b@example.test', nationality: 'x'.repeat(61) })).status).toBe(400)
+    const stamped = await request(app).post('/v1/auth/signup')
+      .send({ ...base, email: 'c@example.test', termsAcceptedAt: '2020-01-01T00:00:00Z' })
+    const me = await request(app).get('/v1/me').set('Authorization', `Bearer ${stamped.body.data.session.accessToken}`)
+    expect(me.body.data.profile.termsAcceptedAt).toBeNull()
+  })
+})
+
 describe('PATCH /v1/me terms acceptance', () => {
   it('stamps termsAcceptedAt once and keeps the first acceptance', async () => {
     const app = createApp(createContext(loadEnv()))

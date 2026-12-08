@@ -25,8 +25,11 @@ const session = {
   user,
 }
 
+const signupUrls: URL[] = []
 const authFetch: typeof globalThis.fetch = async (input) => {
-  const path = new URL(String(input)).pathname
+  const url = new URL(String(input))
+  const path = url.pathname
+  if (path === '/auth/v1/signup') signupUrls.push(url)
   if (path === '/auth/v1/token') return Response.json(session)
   if (path === '/auth/v1/signup') return Response.json(session)
   return Response.json({ message: `unexpected ${path}` }, { status: 500 })
@@ -43,8 +46,12 @@ function appWithSharedClient() {
   const shared = client()
   const createSessionClient = vi.fn(client)
   const ctx = createContext(loadEnv())
-  const app = createApp({ ...ctx, auth: { supabase: shared, devAuthEnabled: false, createSessionClient } })
-  return { app, shared, createSessionClient }
+  const app = createApp({
+    ...ctx,
+    corsOrigins: ['https://app.example.test'],
+    auth: { supabase: shared, devAuthEnabled: false, createSessionClient },
+  })
+  return { app, shared, createSessionClient, store: ctx.store }
 }
 
 describe('auth session isolation', () => {
@@ -69,6 +76,40 @@ describe('auth session isolation', () => {
     expect(res.status).toBe(201)
     expect(createSessionClient).toHaveBeenCalledTimes(1)
     expect((await shared.auth.getSession()).data.session).toBeNull()
+  })
+
+  it('saves the sign-up profile server-side so confirming in any browser skips /complete-profile (bug #24)', async () => {
+    const { app, store } = appWithSharedClient()
+
+    const res = await request(app).post('/v1/auth/signup').send({
+      email: user.email,
+      password: 'password123',
+      displayName: 'Traveler',
+      nationality: 'Filipino',
+      bio: 'Hello Cebu',
+      acceptTerms: true,
+      emailRedirectTo: 'https://app.example.test/onboarding',
+    })
+
+    expect(res.status).toBe(201)
+    const profile = await store.getOrCreateProfile(user.id)
+    expect(profile).toMatchObject({ nationality: 'Filipino', bio: 'Hello Cebu' })
+    expect(profile.termsAcceptedAt).not.toBeNull()
+    expect(signupUrls.at(-1)!.searchParams.get('redirect_to')).toBe('https://app.example.test/onboarding')
+  })
+
+  it('ignores a confirmation redirect to a foreign origin', async () => {
+    const { app } = appWithSharedClient()
+
+    const res = await request(app).post('/v1/auth/signup').send({
+      email: user.email,
+      password: 'password123',
+      displayName: 'Traveler',
+      emailRedirectTo: 'https://evil.example.test/onboarding',
+    })
+
+    expect(res.status).toBe(201)
+    expect(signupUrls.at(-1)!.searchParams.has('redirect_to')).toBe(false)
   })
 
   it('uses a fresh client for every sign-in', async () => {
