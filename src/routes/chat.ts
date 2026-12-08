@@ -5,7 +5,7 @@ import type { AppContext } from '../context.js'
 import { CHAT_MEMORY_MESSAGES } from '../lib/ai.js'
 import { HttpError, notFound } from '../lib/errors.js'
 import { optionalAuth } from '../middleware/auth.js'
-import { recordEngagement } from '../services/progress.js'
+import { tryRecordEngagement } from '../services/progress.js'
 
 const CHAT_MESSAGE_LIMIT = 2_000
 
@@ -19,6 +19,8 @@ const chatBody = z.object({
     .min(1)
     .max(100)
     .refine((messages) => messages.at(-1)?.role === 'user', 'The last message must be from the user.'),
+  /** The app language, so guests (who have no profile) get replies in Cebuano too. */
+  language: z.enum(['en', 'ceb']).optional(),
 })
 
 export function chatRouter(ctx: AppContext) {
@@ -37,7 +39,9 @@ export function chatRouter(ctx: AppContext) {
 
     let reply: string
     try {
-      reply = (await ctx.ai.chat({ landmark, messages: body.messages.slice(-CHAT_MEMORY_MESSAGES) })).trim()
+      reply = (await ctx.ai.chat({
+        landmark, messages: body.messages.slice(-CHAT_MEMORY_MESSAGES), language: body.language ?? 'en',
+      })).trim()
       if (!reply) throw new Error('Empty AI response')
     } catch {
       throw new HttpError(503, 'ai_unavailable', 'The AI guide is unavailable. Please try again later.')
@@ -46,7 +50,7 @@ export function chatRouter(ctx: AppContext) {
     if (reply.length > CHAT_MESSAGE_LIMIT) {
       reply = reply.slice(0, CHAT_MESSAGE_LIMIT - 1).replace(/\p{Surrogate}$/u, '').trimEnd() + '…'
     }
-    const engagement = req.user ? await recordEngagement(ctx.store, req.user.id, landmark.id, 'chat', { displayName: req.user.displayName }) : null
+    const engagement = req.user ? await tryRecordEngagement(ctx.store, req.user.id, landmark.id, 'chat', { displayName: req.user.displayName }) : null
 
     res.set('Cache-Control', 'no-store')
     res.json({

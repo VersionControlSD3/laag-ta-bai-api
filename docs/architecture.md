@@ -49,6 +49,8 @@
 | `quests`, `quest_landmarks` | Thematic routes of 3–5 landmarks and the badge they unlock |
 | `visits` | Each engagement (scan, chat, manual check-in) and the XP it awarded |
 | `reviews` | Ratings and reviews (table ready, endpoints not built yet) |
+| `partners`, `partner_offers` | Partner stores, their secret QR token, and XP-priced discounts (API-only, no RLS policies). See [partner-rewards.md](partner-rewards.md) |
+| `redemptions` | Vouchers issued when a traveler spends XP; `profiles.xp_spent` tracks the total spent |
 
 Row Level Security is on for every table. Landmarks, quests and reviews are publicly readable;
 profiles and visits are readable only by their owner. All writes go through the API with the
@@ -60,10 +62,13 @@ visits rather than stored.
 ## Request flows
 
 **Scan-to-Story** (`POST /v1/scan`): validate the file type and size, sort landmarks by
-distance from the optional GPS point, ask Gemini to pick one (structured JSON with a
-confidence), then apply the SRS rules: confidence ≥ 0.8 and within 500 m means
-`identified`; otherwise return up to five candidates within 1 km. A signed-in traveler
-earns XP on success.
+distance from the optional GPS point, and ask Gemini to pick one (structured JSON with a
+confidence, plus image-related landmark ids and a short `detectedHint`). GPS only counts
+when it is inside the Cebu service area (`src/domain/geofence.ts`). Confidence ≥ 0.8 means
+`identified`; a visit and XP are recorded only when the traveller is inside the landmark's
+geofence (`geofence_radius_m`, default 250 m), otherwise it is a remote preview. Every other
+result returns 3–5 `candidates` with a `candidateSource`: `geofence`, `nearby` (2 km),
+`visual_related` or `popular`.
 
 **Ask bAI** (`POST /v1/chat`): the client keeps the transcript and sends it each turn.
 The server keeps the last 30 messages (15 exchanges), adds a system prompt grounded in the

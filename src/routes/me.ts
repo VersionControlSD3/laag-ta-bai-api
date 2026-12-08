@@ -1,10 +1,12 @@
 import { Router } from 'express'
 import { z } from 'zod'
 import type { AppContext } from '../context.js'
+import { xpBalance } from '../domain/rewards.js'
 import { rankFor } from '../domain/xp.js'
 import { notFound } from '../lib/errors.js'
 import { requireAuth } from '../middleware/auth.js'
 import { questProgress, recordEngagement } from '../services/progress.js'
+import { describeRedemptions } from '../services/rewards.js'
 
 const profileUpdate = z
   .object({
@@ -13,6 +15,8 @@ const profileUpdate = z
     nationality: z.string().trim().max(60).nullable(),
     bio: z.string().trim().max(280).nullable(),
     language: z.enum(['en', 'ceb']),
+    // The server stamps the time; clients can only accept, never backdate or withdraw.
+    acceptTerms: z.literal(true),
   })
   .partial()
   .strict()
@@ -60,6 +64,8 @@ export function meRouter(ctx: AppContext) {
         profile,
         email: user.email,
         rank: rankFor(profile.xp),
+        // Spendable on partner rewards; rank above still uses lifetime xp.
+        xpBalance: xpBalance(profile),
         stats: {
           visitedCount: visitedIds.size,
           districtCoveragePercent: districts.size ? Math.round((visitedDistricts.size / districts.size) * 100) : 0,
@@ -74,9 +80,11 @@ export function meRouter(ctx: AppContext) {
   })
 
   router.patch('/me', async (req, res) => {
-    const update = profileUpdate.parse(req.body)
-    await ctx.store.getOrCreateProfile(req.user!.id, { displayName: req.user!.displayName })
-    const profile = await ctx.store.updateProfile(req.user!.id, update)
+    const { acceptTerms, ...update } = profileUpdate.parse(req.body)
+    const current = await ctx.store.getOrCreateProfile(req.user!.id, { displayName: req.user!.displayName })
+    // Keep the first acceptance as the consent record.
+    const stamp = acceptTerms && !current.termsAcceptedAt ? { termsAcceptedAt: new Date().toISOString() } : {}
+    const profile = await ctx.store.updateProfile(req.user!.id, { ...update, ...stamp })
     res.json({ data: profile })
   })
 
@@ -94,6 +102,13 @@ export function meRouter(ctx: AppContext) {
         newBadges: result.newBadges,
       },
     })
+  })
+
+  // Partner reward vouchers, newest first (ticket #56).
+  router.get('/me/redemptions', async (req, res) => {
+    res.set('Cache-Control', 'private, no-store')
+    const redemptions = await ctx.store.listRedemptions(req.user!.id)
+    res.json({ data: await describeRedemptions(ctx.store, redemptions) })
   })
 
   // SRS 3.1.1.3.c, SRS 3.6.3.2: save places for bookmarks and offline access (task 38).

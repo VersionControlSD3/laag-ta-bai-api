@@ -1,7 +1,15 @@
 import { randomUUID } from 'node:crypto'
-import { LANDMARKS, QUESTS } from '../data/seed.js'
-import type { Profile, SavedPlace, UserAccount, Visit } from '../domain/types.js'
-import type { DataStore, NewUserAccount, StoredUserAccount } from './store.js'
+import { LANDMARKS, PARTNER_OFFERS, PARTNERS, QUESTS } from '../data/seed.js'
+import type { Profile, Redemption, SavedPlace, UserAccount, Visit } from '../domain/types.js'
+import { phtDate } from '../domain/xp.js'
+import {
+  AlreadyRedeemedTodayError,
+  DuplicateRewardError,
+  InsufficientXpError,
+  type DataStore,
+  type NewUserAccount,
+  type StoredUserAccount,
+} from './store.js'
 
 export function createMemoryStore(): DataStore {
   const landmarks = structuredClone(LANDMARKS)
@@ -11,6 +19,11 @@ export function createMemoryStore(): DataStore {
   const users = new Map<string, StoredUserAccount>()
   const usersByEmail = new Map<string, string>()
   const savedPlaces: SavedPlace[] = []
+  const partners = structuredClone(PARTNERS)
+  const offers = structuredClone(PARTNER_OFFERS)
+  const redemptions: Array<Redemption & { idempotencyKey: string }> = []
+  const publicRedemption = ({ idempotencyKey: _key, ...redemption }: Redemption & { idempotencyKey: string }) =>
+    redemption
 
   return {
     async listLandmarks() {
@@ -19,8 +32,17 @@ export function createMemoryStore(): DataStore {
     async getLandmark(id) {
       return landmarks.find((landmark) => landmark.id === id) ?? null
     },
+    async saveLandmark(landmark) {
+      const index = landmarks.findIndex((l) => l.id === landmark.id)
+      if (index >= 0) {
+        landmarks[index] = landmark
+      } else {
+        landmarks.push(landmark)
+      }
+      return landmark
+    },
     async listQuests() {
-      return quests
+      return [...quests].sort((a, b) => a.title.localeCompare(b.title))
     },
     async getOrCreateProfile(userId, defaults) {
       let profile = profiles.get(userId)
@@ -33,8 +55,10 @@ export function createMemoryStore(): DataStore {
           bio: null,
           language: 'en',
           xp: 0,
+          xpSpent: 0,
           streakCount: 0,
           lastActiveDate: null,
+          termsAcceptedAt: null,
         }
         profiles.set(userId, profile)
       }
@@ -51,12 +75,82 @@ export function createMemoryStore(): DataStore {
         .filter((visit) => visit.userId === userId)
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
     },
+    async recordReward({ streakCount, lastActiveDate, ...input }) {
+      // Mirrors public.record_visit: validate first so a failure writes nothing.
+      if (!profiles.has(input.userId)) throw new Error(`profile ${input.userId} not found`)
+      const visit = await this.addVisit(input) // duplicate check + insert run without yielding
+      // No await between reading and writing the profile, so concurrent
+      // rewards cannot overwrite each other's XP.
+      const current = profiles.get(input.userId)!
+      const profile = { ...current, xp: current.xp + input.xpAwarded, streakCount, lastActiveDate }
+      profiles.set(input.userId, profile)
+      return { visit, profile }
+    },
     async addVisit(input) {
-      const visit: Visit = { id: randomUUID(), createdAt: new Date().toISOString(), ...input }
+      const createdAt = new Date().toISOString()
+      // Mirrors the visits_one_reward_per_day unique index.
+      if (
+        input.xpAwarded > 0 &&
+        visits.some(
+          (v) =>
+            v.userId === input.userId &&
+            v.landmarkId === input.landmarkId &&
+            v.xpAwarded > 0 &&
+            phtDate(new Date(v.createdAt)) === phtDate(new Date(createdAt)),
+        )
+      ) {
+        throw new DuplicateRewardError()
+      }
+      const visit: Visit = { id: randomUUID(), createdAt, ...input }
       visits.push(visit)
       const landmark = landmarks.find((l) => l.id === input.landmarkId)
       if (landmark) landmark.visitCount += 1
       return visit
+    },
+    async listPartners() {
+      return partners
+    },
+    async findPartnerByQrToken(qrToken) {
+      return partners.find((p) => p.qrToken === qrToken) ?? null
+    },
+    async listPartnerOffers(partnerId) {
+      return offers.filter((o) => !partnerId || o.partnerId === partnerId)
+    },
+    async listRedemptions(userId) {
+      return redemptions
+        .filter((r) => r.userId === userId)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .map(publicRedemption)
+    },
+    async findRedemptionByKey(userId, idempotencyKey) {
+      const found = redemptions.find((r) => r.userId === userId && r.idempotencyKey === idempotencyKey)
+      return found ? publicRedemption(found) : null
+    },
+    async redeemOffer(input) {
+      // Mirrors public.redeem_offer. No await from here on, so concurrent
+      // redemptions cannot both pass the checks before either writes.
+      const current = profiles.get(input.userId)
+      if (!current) throw new Error(`profile ${input.userId} not found`)
+      const replay = redemptions.find((r) => r.userId === input.userId && r.idempotencyKey === input.idempotencyKey)
+      if (replay) return { redemption: publicRedemption(replay), profile: current, replayed: true }
+      const createdAt = new Date().toISOString()
+      // Mirrors the redemptions_one_per_offer_per_day unique index.
+      if (
+        redemptions.some(
+          (r) =>
+            r.userId === input.userId &&
+            r.offerId === input.offerId &&
+            phtDate(new Date(r.createdAt)) === phtDate(new Date(createdAt)),
+        )
+      ) {
+        throw new AlreadyRedeemedTodayError()
+      }
+      if (current.xp - current.xpSpent < input.xpSpent) throw new InsufficientXpError()
+      const stored = { id: randomUUID(), createdAt, ...input }
+      redemptions.push(stored)
+      const profile = { ...current, xpSpent: current.xpSpent + input.xpSpent }
+      profiles.set(input.userId, profile)
+      return { redemption: publicRedemption(stored), profile, replayed: false }
     },
     async createUserAccount(input: NewUserAccount): Promise<UserAccount> {
       const emailKey = input.email.trim().toLowerCase()
@@ -76,6 +170,9 @@ export function createMemoryStore(): DataStore {
       // Mirror the on_auth_user_created trigger in Postgres
       await this.getOrCreateProfile(id, { displayName: user.displayName })
       return { id: user.id, email: user.email, displayName: user.displayName, createdAt: user.createdAt }
+    },
+    async isEmailRegistered(email: string): Promise<boolean> {
+      return usersByEmail.has(email.trim().toLowerCase())
     },
     async findUserAccountByEmail(email: string): Promise<StoredUserAccount | null> {
       const id = usersByEmail.get(email.trim().toLowerCase())

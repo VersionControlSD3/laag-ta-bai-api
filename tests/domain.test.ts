@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { loadEnv } from '../src/config/env.js'
 import { distanceMeters } from '../src/domain/geo.js'
+import { DEFAULT_GEOFENCE_METERS, geofenceRadius, isInCebu } from '../src/domain/geofence.js'
+import { cleanHint, MAX_HINT_LENGTH } from '../src/lib/ai.js'
 import { nextStreak, rankFor } from '../src/domain/xp.js'
 import { withRetry } from '../src/lib/retry.js'
 
@@ -112,3 +114,39 @@ describe('memoryStore user account operations', () => {
   })
 })
 
+
+describe('geofence', () => {
+  it.each([
+    ['Cebu City', 10.3157, 123.8854, true],
+    ['Mactan', 10.31, 124.02, true],
+    ['Bantayan', 11.17, 123.72, true],
+    ['Santander', 9.42, 123.33, true],
+    ['Manila', 14.5995, 120.9842, false],
+    ['Ormoc, Leyte', 11.0, 124.6, false],
+  ])('isInCebu(%s) is %s', (_name, latitude, longitude, expected) => {
+    expect(isInCebu({ latitude, longitude })).toBe(expected)
+  })
+
+  it('uses the landmark radius when set, the default otherwise', () => {
+    expect(geofenceRadius({ geofenceRadiusMeters: 400 })).toBe(400)
+    expect(geofenceRadius({ geofenceRadiusMeters: null })).toBe(DEFAULT_GEOFENCE_METERS)
+    expect(geofenceRadius({})).toBe(DEFAULT_GEOFENCE_METERS)
+    expect(geofenceRadius({ geofenceRadiusMeters: 0 })).toBe(DEFAULT_GEOFENCE_METERS)
+  })
+})
+
+describe('cleanHint', () => {
+  it('keeps a short plain line', () => {
+    expect(cleanHint('  **Historic**  stone\nchurch ')).toBe('Historic stone church')
+  })
+  it('drops empty or non-string values', () => {
+    expect(cleanHint('   ')).toBeNull()
+    expect(cleanHint(42)).toBeNull()
+    expect(cleanHint(undefined)).toBeNull()
+  })
+  it('truncates long hints', () => {
+    const hint = cleanHint('word '.repeat(40))!
+    expect(hint.length).toBeLessThanOrEqual(MAX_HINT_LENGTH)
+    expect(hint.endsWith('…')).toBe(true)
+  })
+})
