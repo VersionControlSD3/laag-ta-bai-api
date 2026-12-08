@@ -64,17 +64,31 @@ paths:
       description: |
         Returns 409 (`conflict`) when the email already has an account, confirmed or not, including
         Google accounts. The check runs before Supabase, which would otherwise hide the duplicate.
+        Persists optional `nationality`, `bio`, and server-stamped `termsAcceptedAt` (when
+        `acceptTerms: true`) at sign-up time so confirmed email users bypass `/complete-profile`
+        on any browser or device (bug #24). Date of birth is never accepted or stored.
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
+              additionalProperties: false
               required: [email, password, displayName]
               properties:
                 email: { type: string, format: email }
                 password: { type: string, minLength: 8 }
                 displayName: { type: string, minLength: 1, maxLength: 60 }
+                nationality: { type: [string, 'null'], maxLength: 60 }
+                bio: { type: [string, 'null'], maxLength: 280 }
+                acceptTerms:
+                  type: boolean
+                  const: true
+                  description: Records Terms of Use acceptance at sign-up. The server stamps `termsAcceptedAt` to the current time; clients cannot backdate or withdraw it.
+                emailRedirectTo:
+                  type: string
+                  format: uri
+                  description: Trusted frontend URL (matching an allowed CORS origin) to redirect the traveler to after clicking the email confirmation link.
       responses:
         '201':
           description: User registered successfully

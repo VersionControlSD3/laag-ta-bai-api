@@ -51,14 +51,14 @@ export function createMemoryStore(): DataStore {
           id: userId,
           displayName: defaults?.displayName ?? 'Traveler',
           avatarUrl: null,
-          nationality: null,
-          bio: null,
+          nationality: defaults?.nationality ?? null,
+          bio: defaults?.bio ?? null,
           language: 'en',
           xp: 0,
           xpSpent: 0,
           streakCount: 0,
           lastActiveDate: null,
-          termsAcceptedAt: null,
+          termsAcceptedAt: defaults?.termsAcceptedAt ?? null,
         }
         profiles.set(userId, profile)
       }
@@ -167,8 +167,13 @@ export function createMemoryStore(): DataStore {
       }
       users.set(id, user)
       usersByEmail.set(emailKey, id)
-      // Mirror the on_auth_user_created trigger in Postgres
-      await this.getOrCreateProfile(id, { displayName: user.displayName })
+      // Mirror the on_auth_user_created trigger + server-side sign-up profile persistence in Postgres
+      await this.getOrCreateProfile(id, {
+        displayName: user.displayName,
+        nationality: input.nationality ?? null,
+        bio: input.bio ?? null,
+        termsAcceptedAt: input.termsAcceptedAt ?? null,
+      })
       return { id: user.id, email: user.email, displayName: user.displayName, createdAt: user.createdAt }
     },
     async isEmailRegistered(email: string): Promise<boolean> {
