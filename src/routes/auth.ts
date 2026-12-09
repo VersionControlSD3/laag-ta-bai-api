@@ -4,15 +4,52 @@ import { rateLimit } from 'express-rate-limit'
 import { z } from 'zod'
 import type { AppContext } from '../context.js'
 import { hashPassword, verifyPassword } from '../lib/authCrypto.js'
-import { conflict, unauthorized } from '../lib/errors.js'
+import { badRequest, conflict, unauthorized } from '../lib/errors.js'
+import { withRetry } from '../lib/retry.js'
 import { requireAuth } from '../middleware/auth.js'
 import { passwordRecoveryRouter } from './passwordRecovery.js'
 
-const signupSchema = z.object({
-  email: z.string().trim().email(),
-  password: z.string().min(8, 'Password must be at least 8 characters'),
-  displayName: z.string().trim().min(1, 'Display name is required').max(60),
-})
+const optionalTrimmedText = (max: number) =>
+  z
+    .string()
+    .trim()
+    .max(max)
+    .transform((value) => value || null)
+    .nullable()
+    .optional()
+
+const signupSchema = z
+  .object({
+    email: z.string().trim().email(),
+    password: z.string().min(8, 'Password must be at least 8 characters'),
+    displayName: z.string().trim().min(1, 'Display name is required').max(60),
+    nationality: optionalTrimmedText(60),
+    bio: optionalTrimmedText(280),
+    // The server stamps the time; clients can only accept, never backdate or withdraw.
+    acceptTerms: z.literal(true).optional(),
+    emailRedirectTo: z
+      .url({ protocol: /^https?$/ })
+      .refine((value) => {
+        const url = URL.parse(value)
+        return (
+          Boolean(url) &&
+          !url!.username &&
+          !url!.password &&
+          !value.includes('#') &&
+          (url!.protocol === 'https:' || ['localhost', '127.0.0.1', '[::1]'].includes(url!.hostname))
+        )
+      }, 'Use an HTTPS redirect URL without credentials or a fragment (HTTP is allowed for localhost)')
+      .optional(),
+  })
+  .strict()
+
+function isAllowedRedirectOrigin(redirectTo: string, corsOrigins: string[]): boolean {
+  if (corsOrigins.includes('*')) return true
+  const targetOrigin = URL.parse(redirectTo)?.origin
+  if (!targetOrigin) return false
+  const allowed = new Set(corsOrigins.map((origin) => URL.parse(origin)?.origin ?? origin))
+  return allowed.has(targetOrigin)
+}
 
 const emailStatusSchema = z.object({ email: z.string().trim().email() })
 
@@ -54,19 +91,29 @@ export function authRouter(ctx: AppContext) {
     res.json({ data: { registered: await ctx.store.isEmailRegistered(email) } })
   })
 
-  // Issue #6: Sign Up API
+  // Issue #6 / Bug #24: Sign Up API
   router.post('/auth/signup', async (req, res) => {
-    const { email, password, displayName } = signupSchema.parse(req.body)
+    const { email, password, displayName, nationality, bio, acceptTerms, emailRedirectTo } = signupSchema.parse(req.body)
+    if (emailRedirectTo && !isAllowedRedirectOrigin(emailRedirectTo, ctx.corsOrigins)) {
+      throw badRequest('Invalid emailRedirectTo origin')
+    }
+
+    const termsAcceptedAt = acceptTerms ? new Date().toISOString() : undefined
 
     const authClient = sessionClient(ctx)
     if (authClient) {
       // Supabase would answer a taken email as if it were new (and email the owner), so check first.
       if (await ctx.store.isEmailRegistered(email)) throw conflict(EMAIL_TAKEN)
+      const metadata: Record<string, string> = { display_name: displayName }
+      if (nationality) metadata.nationality = nationality
+      if (bio) metadata.bio = bio
+
       const { data, error } = await authClient.auth.signUp({
         email,
         password,
         options: {
-          data: { display_name: displayName },
+          data: metadata,
+          ...(emailRedirectTo ? { emailRedirectTo } : {}),
         },
       })
 
@@ -82,6 +129,33 @@ export function authRouter(ctx: AppContext) {
 
       const user = data.user
       const session = data.session
+
+      // Bug #24: persist nationality, bio, and server-stamped Terms acceptance at sign-up time
+      // so confirming the email in any browser/WebView/device skips /complete-profile.
+      const profilePatch: { nationality?: string | null; bio?: string | null; termsAcceptedAt?: string } = {}
+      if (nationality !== undefined) profilePatch.nationality = nationality
+      if (bio !== undefined) profilePatch.bio = bio
+      if (termsAcceptedAt) profilePatch.termsAcceptedAt = termsAcceptedAt
+
+      if (user && Object.keys(profilePatch).length > 0) {
+        try {
+          await withRetry(
+            async () => {
+              const current = await ctx.store.getOrCreateProfile(user.id, { displayName })
+              const update = { ...profilePatch }
+              // Keep the first acceptance as the consent record.
+              if (update.termsAcceptedAt && current.termsAcceptedAt) delete update.termsAcceptedAt
+              if (Object.keys(update).length > 0) {
+                await ctx.store.updateProfile(user.id, update)
+              }
+            },
+            { attempts: 3, baseDelayMs: 150 },
+          )
+        } catch (err) {
+          // The auth user was already created; do not fail with 500 or retries would hit 409.
+          console.warn('Failed to persist sign-up profile fields:', err instanceof Error ? err.message : String(err))
+        }
+      }
 
       return res.status(201).json({
         data: {
@@ -116,6 +190,9 @@ export function authRouter(ctx: AppContext) {
       email,
       passwordHash,
       displayName,
+      nationality: nationality ?? null,
+      bio: bio ?? null,
+      termsAcceptedAt: termsAcceptedAt ?? null,
     })
 
     return res.status(201).json({

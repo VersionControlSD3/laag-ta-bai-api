@@ -46,7 +46,21 @@ export class AlreadyRedeemedTodayError extends Error {
   }
 }
 
-export type NewUserAccount ={ email: string; passwordHash: string; displayName: string }
+export type ProfileDefaults = {
+  displayName?: string
+  nationality?: string | null
+  bio?: string | null
+  termsAcceptedAt?: string | null
+}
+
+export type NewUserAccount = {
+  email: string
+  passwordHash: string
+  displayName: string
+  nationality?: string | null
+  bio?: string | null
+  termsAcceptedAt?: string | null
+}
 export type StoredUserAccount = UserAccount & { passwordHash: string }
 
 /**
@@ -61,7 +75,7 @@ export interface DataStore {
   saveLandmark(landmark: Landmark): Promise<Landmark>
   listQuests(): Promise<Quest[]>
   /** Returns the profile, creating a default one on first access. */
-  getOrCreateProfile(userId: string, defaults?: { displayName?: string }): Promise<Profile>
+  getOrCreateProfile(userId: string, defaults?: ProfileDefaults): Promise<Profile>
   updateProfile(userId: string, update: ProfileUpdate & Partial<Pick<Profile, 'xp' | 'streakCount' | 'lastActiveDate' | 'termsAcceptedAt'>>): Promise<Profile>
   listVisits(userId: string): Promise<Visit[]>
   /** Throws DuplicateRewardError for a second XP-earning visit on the same PHT day. */
