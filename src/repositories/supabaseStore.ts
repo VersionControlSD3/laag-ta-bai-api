@@ -250,10 +250,17 @@ export function createSupabaseStore(db: SupabaseClient): DataStore {
       // Profiles are normally created by the on_auth_user_created trigger; this is a fallback.
       const existing = check(await db.from('profiles').select('*').eq('id', userId).maybeSingle())
       if (existing) return toProfile(existing as ProfileRow)
+      const insertRow: Partial<ProfileRow> & { id: string; display_name: string } = {
+        id: userId,
+        display_name: defaults?.displayName ?? 'Traveler',
+      }
+      if (defaults?.nationality !== undefined) insertRow.nationality = defaults.nationality
+      if (defaults?.bio !== undefined) insertRow.bio = defaults.bio
+      if (defaults?.termsAcceptedAt !== undefined) insertRow.terms_accepted_at = defaults.termsAcceptedAt
       const created = check(
         await db
           .from('profiles')
-          .insert({ id: userId, display_name: defaults?.displayName ?? 'Traveler' })
+          .insert(insertRow)
           .select('*')
           .single(),
       )
@@ -379,13 +386,23 @@ export function createSupabaseStore(db: SupabaseClient): DataStore {
       }
     },
     async createUserAccount(input) {
+      const userMetadata: Record<string, string> = { display_name: input.displayName }
+      if (input.nationality) userMetadata.nationality = input.nationality
+      if (input.bio) userMetadata.bio = input.bio
       const { data, error } = await db.auth.admin.createUser({
         email: input.email,
         password: input.passwordHash,
         email_confirm: true,
-        user_metadata: { display_name: input.displayName },
+        user_metadata: userMetadata,
       })
       if (error || !data.user) throw new Error(`Supabase user creation failed: ${error?.message}`)
+      const update: { nationality?: string | null; bio?: string | null; termsAcceptedAt?: string } = {}
+      if (input.nationality !== undefined) update.nationality = input.nationality
+      if (input.bio !== undefined) update.bio = input.bio
+      if (input.termsAcceptedAt) update.termsAcceptedAt = input.termsAcceptedAt
+      if (Object.keys(update).length > 0) {
+        await this.updateProfile(data.user.id, update)
+      }
       return {
         id: data.user.id,
         email: data.user.email ?? input.email,
