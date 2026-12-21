@@ -1,12 +1,13 @@
 import './instrument.js'
 
-// Express must load after Sentry registers its instrumentation hooks.
+// Vercel detects Express here, and the dynamic import lets Sentry initialize first.
+const { default: express } = await import('express')
 const { createApp, createContext } = await import('./createApp.js')
 const { loadEnv } = await import('./config/env.js')
 
 const env = loadEnv()
 const ctx = createContext(env)
-const app = createApp(ctx)
+const app = createApp(ctx, express())
 
 app.listen(env.PORT, () => {
   console.log(`laag-ta-bai-api listening on http://localhost:${env.PORT}`)
